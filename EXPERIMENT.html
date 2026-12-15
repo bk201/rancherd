@@ -1,0 +1,259 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>buildkit-cache-mounts experiments</title>
+<style>
+  body { margin: 0; font-family: var(--font-sans, system-ui, sans-serif); background: var(--background, #fff); color: var(--foreground, #171717); font-size: 14px; line-height: 1.5; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 28px 0 6px; }
+  h3 { font-size: 14px; margin: 18px 0 4px; }
+  p { margin: 4px 0 8px; }
+  .muted { color: var(--muted-foreground, #6b7280); }
+  code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12.5px; }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0 4px; }
+  .tabs button { font: inherit; padding: 4px 12px; border-radius: var(--radius, 6px); border: 1px solid var(--border, #e5e7eb); background: var(--card, #fff); color: var(--card-foreground, #171717); cursor: pointer; }
+  .tabs button:hover { background: var(--accent, #f3f4f6); color: var(--accent-foreground, #171717); }
+  .tabs button.on { background: var(--primary, #171717); color: var(--primary-foreground, #fff); border-color: var(--primary, #171717); }
+  .panel { padding: 16px; border-radius: var(--radius, 6px); background: var(--card, #fff); color: var(--card-foreground, #171717); border: 1px solid var(--border, #e5e7eb); margin-top: 8px; }
+  svg text { font-family: var(--font-sans, system-ui, sans-serif); }
+  .flow { width: 100%; height: auto; display: block; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12px; margin: 6px 0 0; }
+  .sw { display: inline-block; width: 22px; vertical-align: middle; margin-right: 6px; border-radius: 2px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border, #e5e7eb); vertical-align: top; }
+  th { font-weight: 600; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  .bars .row { display: grid; grid-template-columns: 150px 1fr 56px; align-items: center; gap: 8px; margin: 3px 0; font-size: 12.5px; }
+  .bars .track { display: flex; height: 20px; border-radius: 3px; overflow: hidden; background: var(--muted, #f3f4f6); }
+  .bars .seg { height: 100%; display: flex; align-items: center; justify-content: center; font-size: 10.5px; color: #fff; overflow: hidden; white-space: nowrap; border-right: 1px solid var(--card, #fff); }
+  .bars .tot { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .note { font-size: 12.5px; }
+  .tag { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 999px; border: 1px solid var(--border, #e5e7eb); margin-left: 6px; }
+  .good { color: var(--chart-2, #16a34a); }
+  .bad { color: var(--destructive, #dc2626); }
+</style>
+</head>
+<body>
+
+<h1>Speeding up <code>buildkit-cache-mounts</code> (save &amp; restore)</h1>
+<p class="muted">harvester/rancherd CI, mounts <code>rancherd-go-mod-gha-ci</code> (1.95 GB) and <code>rancherd-go-build-gha-ci</code> (5.57 GB), builder <code>default</code> (docker driver). CI numbers: bk201/rancherd, ubuntu-latest, one cold/save run + one warm re-run per step.</p>
+
+<h2>Results on CI</h2>
+<table>
+  <thead><tr><th>Step</th><th>What changed</th><th class="n">Save (post)</th><th class="n">Warm restore</th><th class="n">Warm <code>make ci</code></th><th class="n">Warm job</th></tr></thead>
+  <tbody>
+    <tr><td>reference</td><td>upstream PR run 49460566878</td><td class="n">182s</td><td class="n">149s</td><td class="n">123s</td><td class="n">277s</td></tr>
+    <tr><td><b>exp0</b> <code>cd73ca3</code></td><td>baseline: local copy of the action, unchanged</td><td class="n">180s</td><td class="n">121s</td><td class="n">90s</td><td class="n">221s</td></tr>
+    <tr><td><b>exp1</b> <code>da2987e</code></td><td>save via <code>--output type=tar,dest=-</code>; no scratch/COPY stage</td><td class="n">104s</td><td class="n">142s<span class="muted">*</span></td><td class="n">94s</td><td class="n">240s</td></tr>
+    <tr><td><b>exp2</b></td><td>inject via stdin tar context</td><td class="n" colspan="4"><span class="bad">rejected locally</span> — inject 40.6s vs 27.2s</td></tr>
+    <tr><td><b>exp3</b> <code>968cdee</code></td><td>store <code>&lt;id&gt;.tar.zst</code>, (de)compress inside BuildKit</td><td class="n good"><b>39s</b></td><td class="n good"><b>84s</b></td><td class="n">105s</td><td class="n good"><b>193s</b></td></tr>
+  </tbody>
+</table>
+<p class="note muted">* exp1 did not change restore; the same code took 121s and 142s on two runners, so treat differences under ~20% as noise. All warm runs: 0 <code>go: downloading</code>, <code>[build]</code> 5–7s.</p>
+
+<h2>Where the time goes (CI phases)</h2>
+<div class="panel">
+  <h3 style="margin-top:0">Save (job-end post step)</h3>
+  <div class="bars" id="saveBars"></div>
+  <h3>Warm restore (restore step)</h3>
+  <div class="bars" id="restoreBars"></div>
+  <div class="legend" id="phaseLegend"></div>
+</div>
+
+<h2>How data moves</h2>
+<p>Three places hold the data: the <b>GitHub Actions cache</b> (remote), the <b>runner disk</b> (<code>$RUNNER_TEMP/buildkit-cache-mounts</code>), and <b>BuildKit</b> (cache mounts and build snapshots inside dockerd). Arrow thickness ∝ bytes moved; labels show size and CI time.</p>
+<div class="tabs" id="tabs"></div>
+<div class="panel">
+  <div id="flowTitle" style="font-weight:600"></div>
+  <div id="flowDesc" class="note muted" style="margin-bottom:6px"></div>
+  <h3>Save</h3>
+  <div id="flowSave"></div>
+  <h3>Restore</h3>
+  <div id="flowRestore"></div>
+  <div class="legend">
+    <span><span class="sw" style="height:8px;background:var(--chart-1,#e76e50)"></span>uncompressed tar data (~7.5 GB)</span>
+    <span><span class="sw" style="height:3px;background:var(--chart-2,#2a9d90)"></span>zstd-compressed (~1.6–1.7 GB)</span>
+    <span><span class="sw" style="height:2px;background:var(--muted-foreground,#6b7280)"></span>files written into the mounts</span>
+  </div>
+</div>
+
+<h2>Notes</h2>
+<ul class="note">
+  <li><b>exp1</b> drops one full 7.5 GB copy inside BuildKit (the <code>COPY --from=extract</code> into scratch) and replaces the local exporter with a tar stream unpacked on the runner (only <code>cache-output/</code>).</li>
+  <li><b>exp2</b> is slower: a stdin tar context is uploaded, unpacked into a "remote build context", then copied again (<code>copy /context /</code>) before the RUN sees it. Also needs GNU-format tar and the Dockerfile inside the tar.</li>
+  <li><b>exp3</b> moves ~1.7 GB instead of 7.5 GB across every runner↔BuildKit hop and every runner-disk write, and makes actions/cache's own zstd nearly free. Needs zstd in the helper: alpine:3.25 + <code>apk add zstd</code>, which took 15.6s on CI (0.8s locally) — a prebuilt helper image would remove that.</li>
+  <li>What remains on restore: writing 7.5 GB of small files into the mounts (~49s). Only caching less reduces it: go-build is 5.4 GB, 3.8 GB of which are the two release arches; tests + lint add ~1.6 GB.</li>
+</ul>
+
+<script>
+(function () {
+  const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  const C = {
+    big: css('--chart-1') || '#e76e50',
+    zst: css('--chart-2') || '#2a9d90',
+    c3: css('--chart-3') || '#274754',
+    c4: css('--chart-4') || '#e8c468',
+    c5: css('--chart-5') || '#f4a462',
+    fg: css('--foreground') || '#171717',
+    muted: css('--muted-foreground') || '#6b7280',
+    lane: css('--muted') || '#f3f4f6',
+    card: css('--card') || '#ffffff',
+    border: css('--border') || '#e5e7eb',
+    bad: css('--destructive') || '#dc2626',
+  };
+
+  // ---------- phase bars ----------
+  const PH = {
+    'BuildKit copy': C.big, 'runner↔BuildKit transfer': C.c3, 'actions/cache zstd': C.c4,
+    'network': C.c5, 'write into mounts': C.muted, 'apk add zstd': C.bad, 'other': C.border,
+  };
+  const save = [
+    ['exp0', [['BuildKit copy', 38.3, 'RUN tar'], ['BuildKit copy', 22.9, 'COPY'], ['runner↔BuildKit transfer', 36.0, 'local export'], ['other', 11.3, ''], ['actions/cache zstd', 16.0, 'zstd'], ['network', 55.5, 'upload']]],
+    ['exp1', [['BuildKit copy', 50.2, 'RUN tar'], ['runner↔BuildKit transfer', 38.0, 'tar stream'], ['other', 3.3, ''], ['actions/cache zstd', 9.2, 'zstd'], ['network', 3.3, 'up']]],
+    ['exp3', [['BuildKit copy', 18.7, 'RUN tar|zstd'], ['runner↔BuildKit transfer', 3.6, ''], ['other', 2.2, ''], ['actions/cache zstd', 4.6, ''], ['network', 9.8, 'up']]],
+  ];
+  const restore = [
+    ['exp0', [['network', 9.7, 'dl'], ['actions/cache zstd', 28.2, 'unzstd'], ['runner↔BuildKit transfer', 25.5, 'context 7.5 GB'], ['write into mounts', 48.1, 'tar -x'], ['other', 8.2, '']]],
+    ['exp1', [['network', 4.3, ''], ['actions/cache zstd', 34.6, 'unzstd'], ['runner↔BuildKit transfer', 30.2, 'context 7.5 GB'], ['write into mounts', 63.7, 'tar -x'], ['other', 7.8, '']]],
+    ['exp3', [['network', 10.5, 'dl'], ['actions/cache zstd', 4.6, ''], ['runner↔BuildKit transfer', 3.1, ''], ['apk add zstd', 15.6, 'apk'], ['write into mounts', 49.4, 'zstd -d | tar -x'], ['other', 0.8, '']]],
+  ];
+  function bars(el, rows, labels) {
+    const max = Math.max(...rows.map(r => r[1].reduce((a, s) => a + s[1], 0)));
+    el.innerHTML = rows.map(([name, segs]) => {
+      const tot = segs.reduce((a, s) => a + s[1], 0);
+      const inner = segs.map(([k, v, lab]) =>
+        `<div class="seg" title="${k}${lab ? ' — ' + lab : ''}: ${v}s" style="width:${v / max * 100}%;background:${PH[k]};${k === 'other' ? 'color:' + C.fg : ''}">${v / max > 0.07 ? (lab || '') : ''}</div>`).join('');
+      return `<div class="row"><div>${labels[name]}</div><div class="track">${inner}</div><div class="tot">${Math.round(tot)}s</div></div>`;
+    }).join('');
+  }
+  const names = { exp0: 'exp0 baseline', exp1: 'exp1 tar stream', exp3: 'exp3 + zstd tars' };
+  bars(document.getElementById('saveBars'), save, names);
+  bars(document.getElementById('restoreBars'), restore, names);
+  document.getElementById('phaseLegend').innerHTML = Object.entries(PH).map(([k, c]) =>
+    `<span><span class="sw" style="height:10px;background:${c}"></span>${k}</span>`).join('');
+
+  // ---------- flow diagrams ----------
+  // lanes: 0 = GitHub cache, 1 = runner disk, 2 = BuildKit
+  const LANES = ['GitHub Actions cache', 'Runner disk', 'BuildKit (dockerd)'];
+  // node: [lane, title, subtitle, kind]  kind: 'mount' | 'store' | 'proc'
+  // edge (between consecutive nodes): [label, kind]  kind: 'big' | 'zst' | 'files' | 'none'
+  const FLOWS = {
+    exp0: {
+      title: 'exp0 — baseline (upstream action)',
+      desc: 'Save: RUN tar into a layer, COPY into a scratch stage, local exporter to the runner, then actions/cache compresses and uploads. Restore: actions/cache downloads and decompresses to <id>.tar files, which are sent as the build context and untarred into the mounts.',
+      save: [
+        [[2, 'cache mounts', '7.5 GB of files', 'mount'], [2, 'RUN tar -cf', '/cache-output layer', 'proc'], [2, 'FROM scratch', 'COPY --from=extract', 'proc'], [1, '<id>.tar ×2', '7.5 GB', 'store'], [1, 'tar | zstd', 'actions/cache', 'proc'], [0, 'cache.tzst', '1.61 GB', 'store']],
+        [['tar 38.3s', 'big'], ['COPY 7.5 GB · 22.9s', 'big'], ['local exporter 7.5 GB · 36.0s', 'big'], ['read 7.5 GB', 'big'], ['upload · 55.5s', 'zst']],
+      ],
+      restore: [
+        [[0, 'cache.tzst', '1.61 GB', 'store'], [1, 'unzstd | tar -x', 'actions/cache', 'proc'], [1, '<id>.tar ×2', '7.5 GB', 'store'], [2, 'build context', 'bind /cache-source', 'proc'], [2, 'RUN tar -xpf', '', 'proc'], [2, 'cache mounts', '7.5 GB of files', 'mount']],
+        [['download · 9.7s', 'zst'], ['write 7.5 GB · 28.2s', 'big'], ['context 7.5 GB · 25.5s', 'big'], ['', 'big'], ['tar -x · 48.1s', 'files']],
+      ],
+    },
+    exp1: {
+      title: 'exp1 — save via a tar output stream',
+      desc: 'Save only: the extract stage is exported with --output type=tar,dest=- and piped to tar -x on the runner, which keeps only cache-output/. The FROM scratch + COPY stage and the local exporter are gone. Restore is unchanged from exp0.',
+      save: [
+        [[2, 'cache mounts', '7.5 GB of files', 'mount'], [2, 'RUN tar -cf', '/cache-output layer', 'proc'], [1, 'tar -x cache-output', 'stdout pipe', 'proc'], [1, '<id>.tar ×2', '7.5 GB', 'store'], [1, 'tar | zstd', 'actions/cache', 'proc'], [0, 'cache.tzst', '1.61 GB', 'store']],
+        [['tar 50.2s', 'big'], ['type=tar stream 7.5 GB · 38.0s', 'big'], ['write 7.5 GB', 'big'], ['read 7.5 GB', 'big'], ['upload · 3.3s', 'zst']],
+      ],
+      restore: 'exp0',
+    },
+    exp2: {
+      title: 'exp2 — inject via a stdin tar context (rejected locally)',
+      desc: 'Restore only: Dockerfile + <id>.tar files are streamed as one GNU tar on stdin. BuildKit stores the upload as a remote context, unpacks it, then copies it again before the RUN can bind it. Local numbers (no CI run): inject 40.6s vs 27.2s baseline.',
+      save: 'exp1',
+      restore: [
+        [[0, 'cache.tzst', '1.61 GB', 'store'], [1, 'unzstd | tar -x', 'actions/cache', 'proc'], [1, 'tar --format=gnu', 'Dockerfile + <id>.tar', 'proc'], [2, 'remote context', 'upload + unpack', 'proc'], [2, 'copy /context /', 'snapshot', 'proc'], [2, 'RUN tar -xpf', '', 'proc'], [2, 'cache mounts', '7.5 GB of files', 'mount']],
+        [['download', 'zst'], ['write 7.5 GB', 'big'], ['stdin 7.5 GB', 'big'], ['local 14.3s', 'big'], ['copy 7.5 GB · local 5.2s', 'big'], ['tar -x · local 13.2s', 'files']],
+      ],
+      bad: true,
+    },
+    exp3: {
+      title: 'exp3 — store zstd-compressed tars (on top of exp1)',
+      desc: 'Compression moves into BuildKit (tar | zstd -T0, zstd -dc | tar -xp) so every runner↔BuildKit hop and runner-disk write carries ~1.7 GB. actions/cache then recompresses an already compressed file (cheap). The helper stage installs zstd with apk.',
+      save: [
+        [[2, 'cache mounts', '7.5 GB of files', 'mount'], [2, 'RUN tar | zstd -T0', '/cache-output layer', 'proc'], [1, 'tar -x cache-output', 'stdout pipe', 'proc'], [1, '<id>.tar.zst ×2', '1.69 GB', 'store'], [1, 'tar | zstd', 'actions/cache', 'proc'], [0, 'cache.tzst', '1.60 GB', 'store']],
+        [['tar|zstd 18.7s', 'big'], ['type=tar stream 1.7 GB · 3.6s', 'zst'], ['write 1.7 GB', 'zst'], ['read 1.7 GB · 4.6s', 'zst'], ['upload · 9.8s', 'zst']],
+      ],
+      restore: [
+        [[0, 'cache.tzst', '1.60 GB', 'store'], [1, 'unzstd | tar -x', 'actions/cache', 'proc'], [1, '<id>.tar.zst ×2', '1.69 GB', 'store'], [2, 'build context', 'bind /cache-source', 'proc'], [2, 'zstd -dc | tar -xp', '+ apk add zstd 15.6s', 'proc'], [2, 'cache mounts', '7.5 GB of files', 'mount']],
+        [['download · 10.5s', 'zst'], ['write 1.7 GB · 4.6s', 'zst'], ['context 1.7 GB · 3.1s', 'zst'], ['', 'zst'], ['tar -x · 49.4s', 'files']],
+      ],
+    },
+  };
+
+  const NS = 'http://www.w3.org/2000/svg';
+  function el(tag, attrs, parent, text) {
+    const e = document.createElementNS(NS, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (text != null) e.textContent = text;
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+  function draw(target, def) {
+    const [nodes, edges] = def;
+    const laneH = 74, labelW = 112, nodeW = 132, nodeH = 46;
+    const cols = nodes.length, colW = Math.max(150, (980 - labelW) / cols);
+    const W = labelW + cols * colW, H = laneH * 3 + 8;
+    target.innerHTML = '';
+    const svg = el('svg', { viewBox: `0 0 ${W} ${H}`, class: 'flow', role: 'img' }, target);
+    const defs = el('defs', {}, svg);
+    for (const [id, col] of [['big', C.big], ['zst', C.zst], ['files', C.muted]]) {
+      const m = el('marker', { id: 'ah-' + id + target.id, viewBox: '0 0 10 10', refX: 8, refY: 5, markerWidth: 5, markerHeight: 5, orient: 'auto-start-reverse' }, defs);
+      el('path', { d: 'M0,0 L10,5 L0,10 z', fill: col }, m);
+    }
+    LANES.forEach((name, i) => {
+      el('rect', { x: 0, y: i * laneH + 2, width: W, height: laneH - 4, rx: 6, fill: C.lane, opacity: 0.7 }, svg);
+      el('text', { x: 10, y: i * laneH + laneH / 2 + 4, 'font-size': 11.5, 'font-weight': 600, fill: C.muted }, svg, name);
+    });
+    const pos = nodes.map(([lane], i) => ({ x: labelW + i * colW + (colW - nodeW) / 2, y: lane * laneH + (laneH - nodeH) / 2 }));
+    // edges first
+    edges.forEach(([label, kind], i) => {
+      const a = pos[i], b = pos[i + 1];
+      const col = kind === 'big' ? C.big : kind === 'zst' ? C.zst : C.muted;
+      const w = kind === 'big' ? 7 : kind === 'zst' ? 2.5 : 1.8;
+      const x1 = a.x + nodeW, y1 = a.y + nodeH / 2, x2 = b.x - 3, y2 = b.y + nodeH / 2;
+      const mx = (x1 + x2) / 2;
+      el('path', { d: `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`, fill: 'none', stroke: col, 'stroke-width': w, 'stroke-linecap': 'round', 'marker-end': `url(#ah-${kind}${target.id})`, opacity: 0.9, 'stroke-dasharray': kind === 'files' ? '4 3' : '' }, svg);
+      if (label) {
+        const ly = y1 === y2 ? y1 - 8 - w / 2 : (y1 + y2) / 2;
+        const tx = el('text', { x: mx, y: ly, 'text-anchor': 'middle', 'font-size': 10.5, fill: C.fg, 'paint-order': 'stroke', stroke: C.lane, 'stroke-width': 3 }, svg);
+        const words = label.split(' · ');
+        words.forEach((wd, j) => el('tspan', { x: mx, dy: j ? 12 : (y1 === y2 ? -(words.length - 1) * 12 : -(words.length - 1) * 6) }, tx, wd));
+      }
+    });
+    nodes.forEach(([lane, title, sub, kind], i) => {
+      const p = pos[i];
+      const stroke = kind === 'mount' ? C.fg : kind === 'store' ? C.zst : C.border;
+      el('rect', { x: p.x, y: p.y, width: nodeW, height: nodeH, rx: kind === 'store' ? 10 : 5, fill: C.card, stroke, 'stroke-width': kind === 'proc' ? 1 : 1.6, 'stroke-dasharray': kind === 'store' ? '' : '' }, svg);
+      el('text', { x: p.x + nodeW / 2, y: p.y + (sub ? 19 : 28), 'text-anchor': 'middle', 'font-size': 11.5, 'font-weight': 600, fill: C.fg }, svg, title);
+      if (sub) el('text', { x: p.x + nodeW / 2, y: p.y + 34, 'text-anchor': 'middle', 'font-size': 10, fill: C.muted }, svg, sub);
+    });
+  }
+
+  const order = ['exp0', 'exp1', 'exp2', 'exp3'];
+  const tabs = document.getElementById('tabs');
+  function show(k) {
+    const f = FLOWS[k];
+    document.getElementById('flowTitle').innerHTML = f.title + (f.bad ? ' <span class="tag bad">rejected</span>' : '');
+    document.getElementById('flowDesc').textContent = f.desc;
+    const sv = typeof f.save === 'string' ? FLOWS[f.save].save : f.save;
+    const rs = typeof f.restore === 'string' ? FLOWS[f.restore].restore : f.restore;
+    draw(document.getElementById('flowSave'), sv);
+    draw(document.getElementById('flowRestore'), rs);
+    if (typeof f.save === 'string') document.getElementById('flowSave').insertAdjacentHTML('afterbegin', `<div class="note muted">unchanged from ${f.save}</div>`);
+    if (typeof f.restore === 'string') document.getElementById('flowRestore').insertAdjacentHTML('afterbegin', `<div class="note muted">unchanged from ${f.restore}</div>`);
+    [...tabs.children].forEach(b => b.classList.toggle('on', b.dataset.k === k));
+  }
+  order.forEach(k => {
+    const b = document.createElement('button');
+    b.textContent = k; b.dataset.k = k; b.onclick = () => show(k);
+    tabs.appendChild(b);
+  });
+  show('exp0');
+})();
+</script>
+</body>
+</html>

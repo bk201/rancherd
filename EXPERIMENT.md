@@ -10,6 +10,9 @@ The action is copied to `.github/actions/buildkit-cache-mounts/` and changed
 one step per commit. Each commit uses its own `key-prefix` part (`expN`) so
 its first CI run starts cold.
 
+`EXPERIMENT.html` (open in a browser) has the same results with
+data-flow figures for each step.
+
 ## Reference (upstream PR #138, run 49460566878)
 
 | | Attempt 1 (cold + save) | Attempt 2 (warm, exact hit) |
