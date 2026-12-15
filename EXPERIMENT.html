@@ -24,7 +24,7 @@
   th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border, #e5e7eb); vertical-align: top; }
   th { font-weight: 600; }
   td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
-  .bars .row { display: grid; grid-template-columns: 150px 1fr 56px; align-items: center; gap: 8px; margin: 3px 0; font-size: 12.5px; }
+  .bars .row { display: grid; grid-template-columns: 150px 1fr 118px; align-items: center; gap: 8px; margin: 3px 0; font-size: 12.5px; }
   .bars .track { display: flex; height: 20px; border-radius: 3px; overflow: hidden; background: var(--muted, #f3f4f6); }
   .bars .seg { height: 100%; display: flex; align-items: center; justify-content: center; font-size: 10.5px; color: #fff; overflow: hidden; white-space: nowrap; border-right: 1px solid var(--card, #fff); }
   .bars .tot { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
@@ -77,6 +77,31 @@
     <span><span class="sw" style="height:2px;background:var(--muted-foreground,#6b7280)"></span>files written into the mounts</span>
   </div>
 </div>
+
+<h2>Local vs CI</h2>
+<p>Same direction for every change, different size: the CI runner's disk is much slower relative to its CPU than the local NVMe (16 cores).</p>
+<p class="note muted">All six CI runs: image ubuntu-26.04 (20261129.15), five regions (us-west-2, us-east-1, centralus, eastus2). CPU-bound <code>validate</code> took 41.9–47.3s in every run (±6%); I/O varied more — the same <code>tar -x</code> took 48.1s vs 63.7s, the unchanged inject 81.8s vs 101.7s.</p>
+<div class="panel">
+  <h3 style="margin-top:0">Per phase, local vs CI</h3>
+  <div class="bars" id="lvcBars"></div>
+  <div class="legend">
+    <span><span class="sw" style="height:10px;background:var(--chart-2,#2a9d90)"></span>local</span>
+    <span><span class="sw" style="height:10px;background:var(--chart-1,#e76e50)"></span>CI</span>
+  </div>
+</div>
+<table style="margin-top:10px">
+  <thead><tr><th></th><th class="n">exp0</th><th class="n">exp1</th><th class="n">exp3</th></tr></thead>
+  <tbody>
+    <tr><td>Extract (save), local → CI</td><td class="n">27.0 → 108.5</td><td class="n">19.8 → 91.5<br><span class="muted">−27% local, −16% CI</span></td><td class="n">12.8 → 24.5<br><span class="good">−53% local, −77% CI</span></td></tr>
+    <tr><td>Inject (restore), local → CI</td><td class="n">27.2 → 81.8</td><td class="n">unchanged</td><td class="n">17.1 → 67.5<br><span class="muted">−37% local, −17% to −34% CI</span></td></tr>
+  </tbody>
+</table>
+<ul class="note">
+  <li><b>Save gains more on CI:</b> steps that write 7.5 GB cost 3.5–5× more there, so writing 1.7 GB instead (exp3) pays off more; the RUN's CI/local ratio fell from ~4× to 2×.</li>
+  <li><b>Restore gains less on CI:</b> writing 7.5 GB of small files into the mounts is the same in every step and takes 49–64s on CI, and <code>apk add zstd</code> (15.6s on CI vs 0.8s locally) eats part of exp3's gain.</li>
+  <li><b>exp1's save gain is within noise on CI:</b> its extract was 17s faster than exp0's, but its RUN happened to be 12s slower on that runner.</li>
+  <li>Local runs ranked the changes correctly (exp3 &gt; exp1 &gt; baseline &gt; exp2) but under-predicted the save gain and over-predicted the restore gain. Every CI number is one run on a random runner; firm percentages would need ~3 cold+warm pairs per step.</li>
+</ul>
 
 <h2>Notes</h2>
 <ul class="note">
@@ -132,6 +157,22 @@
   bars(document.getElementById('restoreBars'), restore, names);
   document.getElementById('phaseLegend').innerHTML = Object.entries(PH).map(([k, c]) =>
     `<span><span class="sw" style="height:10px;background:${c}"></span>${k}</span>`).join('');
+
+  // ---------- local vs CI ----------
+  const LVC = [
+    ['exp0 RUN tar', 10.9, 38.3], ['exp1 RUN tar', 10.0, 50.2], ['exp3 RUN tar|zstd', 9.3, 18.7],
+    ['exp0 COPY stage', 7.0, 22.9],
+    ['exp0 export', 8.9, 36.0], ['exp1 tar stream', 9.5, 38.0], ['exp3 tar stream', 2.6, 3.6],
+    ['exp0 context', 13.7, 25.5], ['exp3 context', 3.4, 3.1],
+    ['exp0 tar -x', 13.2, 48.1], ['exp1 tar -x', 13.2, 63.7], ['exp3 unzstd|tar -x', 13.3, 49.4],
+    ['exp3 apk add zstd', 0.8, 15.6],
+  ];
+  const lmax = Math.max(...LVC.map(r => r[2]));
+  document.getElementById('lvcBars').innerHTML = LVC.map(([n, l, c]) =>
+    `<div class="row"><div>${n}</div><div>` +
+    `<div class="track" style="height:9px;margin-bottom:2px;background:transparent"><div class="seg" title="local ${l}s" style="width:${l / lmax * 100}%;background:${C.zst}"></div></div>` +
+    `<div class="track" style="height:9px;background:transparent"><div class="seg" title="CI ${c}s" style="width:${c / lmax * 100}%;background:${C.big}"></div></div>` +
+    `</div><div class="tot" style="font-weight:400">${l} → ${c}s <span class="muted">${(c / l).toFixed(1)}×</span></div></div>`).join('');
 
   // ---------- flow diagrams ----------
   // lanes: 0 = GitHub cache, 1 = runner disk, 2 = BuildKit
