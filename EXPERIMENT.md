@@ -48,7 +48,9 @@ Local: 16 cores, NVMe, docker 29.7.2, buildx 0.36.1, default (docker) driver.
 The local machine is about 4-6x faster than the CI runner per step, so local
 numbers show the direction and relative size of a change; CI numbers are the
 real measure. "Outer zstd/unzstd" emulates actions/cache
-(`tar | zstd -T0 --long=30`).
+(measured with `tar | zstd -T0 --long=30`; actions/cache v6.1.0 actually runs
+plain `zstdmt`, see "actions/cache compression" below, so the local outer sizes
+are smaller than on CI: 1.20 vs 1.61 GB for exp0).
 
 | Step | Change | Local extract | Local outer zstd | Local outer unzstd | Local inject | Local warm `make ci` | Stored size (outer) | CI cold/save run | CI warm restore | CI warm `make ci` |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -90,10 +92,11 @@ Local cold `make ci` (empty mounts): 215s.
     `command -v zstd || apk add --no-cache zstd` (0.8s; needs network in that
     stage only, the copy RUN stays `--network=none`). Upstream may prefer a
     prebuilt helper image with zstd to avoid the apk download.
-  - The stored entry is larger (1.60 GB vs 1.20 GB locally) because the
-    inner `zstd -3` without `--long` compresses worse than actions/cache's
-    `--long=30`. Download/upload were only ~6s/5s for 1.6 GB on CI, so this
-    costs little; inner `--long` or a higher level could recover it.
+  - The stored entry size is unchanged on CI (1.60 vs 1.61 GB): inner
+    `zstd -T0` and actions/cache's `zstdmt` use the same level. (Locally it
+    looked larger, 1.60 vs 1.20 GB, only because the harness emulated the
+    outer pass with `--long=30`.) Inner `--long` or a higher level could
+    shrink it; download/upload were only 3-11s for 1.6 GB on CI.
   - The stored format changes (`.tar` -> `.tar.zst`). Old entries are
     ignored (inject finds no `<id>.tar.zst`), so callers should bump their
     key prefix, or the action should add a format version to the key.
@@ -125,6 +128,18 @@ The go-mod cache is 1.99 GB. Observations:
   mount, so `validate` runs lint cold every time (22.6s locally, the
   largest step of a warm `make ci`). Mounting it would speed up warm
   builds (separate from this action's speed).
+
+## actions/cache compression
+
+actions/cache v6.1.0 (`55cc834`) has no option to disable compression:
+its inputs are `path`, `key`, `restore-keys`, `upload-chunk-size`,
+`fail-on-cache-miss`, `lookup-only`, `save-always`, and
+`getCompressionMethod()` picks `zstdmt` (zstd -T0, no `--long`) when
+`zstd` is on PATH, else gzip (`tar -z`). The compression method is part of
+the cache version, so entries only match the same method. Workarounds
+(a `zstdmt` shim on PATH, or artifacts with `compression-level: 0`) are
+fragile or lose key/prefix lookup. With exp3 the extra pass costs only
+4.6s on save and 4.6s on restore, so it is not worth working around.
 
 ## Recommendation
 

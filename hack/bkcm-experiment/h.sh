@@ -45,8 +45,8 @@ DF
     tail -1 "$log"; echo "go: downloading lines: $(grep -c 'go: downloading' "$log" || true)"
     grep -E '^#[0-9]+ DONE|RUN --mount' "$log" | grep -B1 DONE | grep -A1 'scripts/(build|test|validate)' | grep -E 'scripts|DONE' ;;
   outer-zstd)   # emulate actions/cache save compression
-    t sh -c "tar -cf - -P -C '$CACHE_PATH' . | zstd -T0 --long=30 -o '$WORK/outer.tzst' -f -q"; ls -l "$WORK/outer.tzst" ;;
+    t sh -c "tar -cf - -P -C '$CACHE_PATH' . | zstd -T0 -o '$WORK/outer.tzst' -f -q"; ls -l "$WORK/outer.tzst" ;;
   outer-unzstd)
     rm -rf "$CACHE_PATH"; mkdir -p "$CACHE_PATH"
-    t sh -c "zstd -d --long=30 -c $WORK/outer.tzst | tar -xf - -P -C '$CACHE_PATH'" ;;
+    t sh -c "zstd -d -c $WORK/outer.tzst | tar -xf - -P -C '$CACHE_PATH'" ;;
 esac
