@@ -9,9 +9,10 @@
 #   KEY_PREFIX    cache key prefix (keys only)
 #   SHA           commit sha appended to the key (keys only)
 #   MOUNTS        newline-separated cache mount ids
-#   CACHE_PATH    runner directory holding one <id>.tar per mount id
+#   CACHE_PATH    runner directory holding one <id>.tar.zst per mount id
 #   BUILDER       optional buildx builder name
-#   HELPER_IMAGE  image with a shell and tar (inject/extract only)
+#   HELPER_IMAGE  image with a shell, tar, and zstd or apk to install it
+#                 (inject/extract only)
 #
 # BuildKit shares a cache mount between builds by its id alone, so a
 # generated Dockerfile that mounts the same ids reaches the same data as the
@@ -116,9 +117,19 @@ build() {
   docker "${args[@]}"
 }
 
-# Each mount is stored as <id>.tar under CACHE_PATH. A tar keeps ownership
-# and read-only modes (Go's module cache is 0555), which the local exporter
-# cannot write back as a non-root user, and is one file instead of many.
+# Each mount is stored as <id>.tar.zst under CACHE_PATH. A tar keeps
+# ownership and read-only modes (Go's module cache is 0555), which the local
+# exporter cannot write back as a non-root user, and is one file instead of
+# many. Compressing inside BuildKit moves about a fifth of the bytes between
+# the runner and BuildKit, and actions/cache recompresses a small file.
+
+# helper_stage prints a "helper" stage: HELPER_IMAGE with zstd.
+helper_stage() {
+  cat <<EOF
+FROM ${HELPER_IMAGE:?HELPER_IMAGE is required} AS helper
+RUN command -v zstd >/dev/null || apk add --no-cache zstd
+EOF
+}
 
 prepare() {
   # actions/cache/restore extracts into an existing tree; start empty so a
@@ -133,8 +144,8 @@ inject() {
   local found=0
   for i in "${!ids[@]}"; do
     run+=" --mount=type=cache,target=/mnt/$i,id=${ids[$i]}"
-    copy+=("if [ -f /cache-source/${ids[$i]}.tar ]; then tar -xpf /cache-source/${ids[$i]}.tar -C /mnt/$i; fi")
-    if [[ -f "$CACHE_PATH/${ids[$i]}.tar" ]]; then
+    copy+=("if [ -f /cache-source/${ids[$i]}.tar.zst ]; then zstd -dcq /cache-source/${ids[$i]}.tar.zst | tar -xpf - -C /mnt/$i; fi")
+    if [[ -f "$CACHE_PATH/${ids[$i]}.tar.zst" ]]; then
       found=1
     fi
   done
@@ -147,20 +158,20 @@ inject() {
   mkdir -p "$CACHE_PATH"
   # The cache directory is the build context, bound at /cache-source.
   build "$CACHE_PATH" <<EOF
-FROM ${HELPER_IMAGE:?HELPER_IMAGE is required}
+$(helper_stage)
 ARG CACHE_BUSTER
 $run \\
-    set -e; $(join '; ' "${copy[@]}")
+    set -eo pipefail; $(join '; ' "${copy[@]}")
 EOF
 }
 
 extract() {
   local run="RUN --network=none"
-  local copy=("mkdir -p /cache-output")
+  local copy=("set -o pipefail" "mkdir -p /cache-output")
   local i
   for i in "${!ids[@]}"; do
     run+=" --mount=type=cache,target=/mnt/$i,id=${ids[$i]},readonly"
-    copy+=("tar -cf /cache-output/${ids[$i]}.tar -C /mnt/$i .")
+    copy+=("tar -cf - -C /mnt/$i . | zstd -T0 -q -o /cache-output/${ids[$i]}.tar.zst")
   done
 
   # Export into a fresh directory so a stale restored copy cannot survive.
@@ -173,7 +184,7 @@ extract() {
   # skips a FROM scratch + COPY stage and the local exporter's file copy;
   # the rest of the helper image in the stream is small and discarded.
   build --output "type=tar,dest=-" "$context" <<EOF |
-FROM ${HELPER_IMAGE:?HELPER_IMAGE is required}
+$(helper_stage)
 ARG CACHE_BUSTER
 $run \\
     $(join ' && ' "${copy[@]}")

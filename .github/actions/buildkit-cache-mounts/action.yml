@@ -60,9 +60,9 @@ inputs:
     required: false
     default: ''
   helper-image:
-    description: 'Image with a POSIX shell and tar, used to copy files into and out of the cache mounts'
+    description: 'Image with a POSIX shell, tar, and zstd (or apk to install it), used to copy files into and out of the cache mounts'
     required: false
-    default: 'registry.suse.com/bci/bci-busybox:latest'
+    default: 'docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc'
 
 outputs:
   key:
