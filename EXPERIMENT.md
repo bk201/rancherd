@@ -129,6 +129,51 @@ The go-mod cache is 1.99 GB. Observations:
   largest step of a warm `make ci`). Mounting it would speed up warm
   builds (separate from this action's speed).
 
+## Local vs CI
+
+The direction of every change matches; the size does not, because the CI
+runner's disk is much slower relative to its CPU than the local NVMe.
+
+Runners: all six CI runs used image ubuntu-26.04 (release 20261129.15)
+in five regions (us-west-2, us-east-1, centralus, eastus2). `validate`
+(CPU-bound, golangci-lint cache never restored) took 41.9-47.3s in every
+run (+-6%), so CPU was similar; I/O varied more: the same `tar -x` into
+the mounts took 48.1s (exp0, us-east-1) and 63.7s (exp1, eastus2), and
+the unchanged inject 81.8s vs 101.7s.
+
+Per phase, local -> CI (seconds):
+
+| Phase | exp0 | exp1 | exp3 | CI / local |
+|---|---|---|---|---|
+| Save: RUN tar inside BuildKit | 10.9 -> 38.3 | 10.0 -> 50.2 | 9.3 -> 18.7 (tar \| zstd) | 3.5-5x; 2x for exp3 |
+| Save: COPY stage | 7.0 -> 22.9 | - | - | 3.3x |
+| Save: export to runner | 8.9 -> 36.0 | 9.5 -> 38.0 | 2.6 -> 3.6 | ~4x for 7.5 GB |
+| Restore: context transfer | 13.7 -> 25.5 | (same code) -> 30.2 | 3.4 -> 3.1 | ~2x for 7.5 GB |
+| Restore: `tar -x` into mounts | 13.2 -> 48.1 | (same code) -> 63.7 | 13.3 -> 49.4 | 3.6-4.8x |
+| Restore: `apk add zstd` | - | - | 0.8 -> 15.6 | ~20x |
+
+Totals, local -> CI:
+
+| | exp0 | exp1 | exp3 |
+|---|---|---|---|
+| Extract (save) | 27.0 -> 108.5 | 19.8 -> 91.5 (-27% local, -16% CI) | 12.8 -> 24.5 (-53% local, -77% CI) |
+| Inject (restore) | 27.2 -> 81.8 | unchanged | 17.1 -> 67.5 (-37% local, -17% to -34% CI) |
+
+- Save gains more on CI: steps that write 7.5 GB cost 3.5-5x more there,
+  so writing 1.7 GB instead (exp3) pays off more; the RUN's CI/local
+  ratio fell from ~4x to 2x.
+- Restore gains less on CI: writing 7.5 GB of small files into the
+  mounts is the same in every step and is 49-64s on CI, and `apk add
+  zstd` (15.6s on CI vs 0.8s locally) eats part of exp3's gain.
+- exp1's save gain is within noise on CI: its extract was 17s faster
+  than exp0's, but its RUN happened to be 12s slower on that runner.
+
+So local runs ranked the changes correctly (exp3 > exp1 > baseline >
+exp2) but under-predicted the save gain and over-predicted the restore
+gain. Every CI number is one run on a randomly assigned runner, and
+identical code varied by up to ~30%; firm percentages would need about
+three cold+warm pairs per step.
+
 ## actions/cache compression
 
 actions/cache v6.1.0 (`55cc834`) has no option to disable compression:
