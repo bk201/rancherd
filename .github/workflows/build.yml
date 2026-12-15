@@ -3,6 +3,8 @@ on:
   push:
     branches:
     - harvester-dev
+    # EXPERIMENT: run CI on pushes to this branch so it saves the cache.
+    - exp/buildkit-cache-mounts-action
     tags:
     - v*
   pull_request:
@@ -23,15 +25,16 @@ jobs:
     # runners.
     - name: Restore BuildKit cache mounts
       if: github.ref_type != 'tag'
-      uses: harvester/harvester-actions/actions/buildkit-cache-mounts@7c7d0f0e4af9cc19fd7cd71769519e280db832c3 # main
+      # EXPERIMENT: local copy of
+      # harvester/harvester-actions/actions/buildkit-cache-mounts@7c7d0f0e4af9cc19fd7cd71769519e280db832c3
+      uses: ./.github/actions/buildkit-cache-mounts
       with:
-        key-prefix: rancherd-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}
+        # EXPERIMENT: "expN" is bumped per experiment so each starts cold.
+        key-prefix: rancherd-go-v1-exp0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}
         mounts: |
           rancherd-go-mod-gha-ci
           rancherd-go-build-gha-ci
         builder: default
-        # TEMP: save on PR runs to verify the cache; drop before merge.
-        save: true
 
     # Build binaries and SHA files
     - name: Run make ci
