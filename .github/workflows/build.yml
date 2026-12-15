@@ -30,7 +30,7 @@ jobs:
       uses: ./.github/actions/buildkit-cache-mounts
       with:
         # EXPERIMENT: "expN" is bumped per experiment so each starts cold.
-        key-prefix: rancherd-go-v1-exp0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}
+        key-prefix: rancherd-go-v1-exp1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}
         mounts: |
           rancherd-go-mod-gha-ci
           rancherd-go-build-gha-ci

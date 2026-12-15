@@ -169,15 +169,16 @@ extract() {
   local context
   context=$(mktemp -d)
 
-  build --output "type=local,dest=$CACHE_PATH" "$context" <<EOF
-FROM ${HELPER_IMAGE:?HELPER_IMAGE is required} AS extract
+  # Stream the extract stage as a tar and unpack only /cache-output. This
+  # skips a FROM scratch + COPY stage and the local exporter's file copy;
+  # the rest of the helper image in the stream is small and discarded.
+  build --output "type=tar,dest=-" "$context" <<EOF |
+FROM ${HELPER_IMAGE:?HELPER_IMAGE is required}
 ARG CACHE_BUSTER
 $run \\
     $(join ' && ' "${copy[@]}")
-
-FROM scratch
-COPY --from=extract /cache-output/ /
 EOF
+    tar -xf - -C "$CACHE_PATH" --strip-components=1 cache-output
   rmdir "$context"
   ls -l "$CACHE_PATH"
 }
